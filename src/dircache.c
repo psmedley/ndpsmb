@@ -30,7 +30,7 @@ static int lockRequest (NDMUTEX mutex)
     return ph->fsphRequestMutex (mutex, 10000);
 }
 
-void lockRelease (NDMUTEX mutex)
+static void lockRelease (NDMUTEX mutex)
 {
     ph->fsphReleaseMutex (mutex);
 }
@@ -132,6 +132,12 @@ static int dceCreate (DirectoryCacheEntry **ppdce, DirectoryCache *pdc, const ch
 
     int l = strlen (path);
     pdce->pszPath = (char *)malloc (l + 1);
+    if (!pdce->pszPath)
+    {
+        free (pdce->aInfos);
+        free (pdce);
+        return ERROR_NOT_ENOUGH_MEMORY;
+    }
     memcpy (pdce->pszPath, path, l + 1);
     
     pdce->pNext = NULL;
@@ -640,7 +646,7 @@ void *dircache_write_begin(filelist_state *state,
 
     lockRequest (pdc->mutex);
     
-    if (pdc->cEntries >= pdc->cMaxEntries)
+    if (pdc->cEntries >= pdc->cMaxEntries && pdc->pEntriesTail)
     {
         /* Remove oldest entry. */
         pdce = pdc->pEntriesTail;
@@ -680,13 +686,12 @@ void dircache_write_end(void *dircachectx)
     DirectoryCacheEntry *pdce = (DirectoryCacheEntry *)dircachectx;
     DirectoryCache *pdc;
 
-    debuglocal(9, "dircache_write_end: pdce %p cInfos %u\n", pdce,
-pdce->cInfos);
-
     if (!pdce)
     {
         return;
     }
+
+    debuglocal(9, "dircache_write_end: pdce %p cInfos %u\n", pdce, pdce->cInfos);
     
     pdc = pdce->pdc;
     
@@ -703,6 +708,26 @@ pdce->cInfos);
         dcInsertEntry (pdce);
     }
     
+    lockRelease (pdc->mutex);
+}
+
+void dircache_write_abort(void *dircachectx)
+{
+    DirectoryCacheEntry *pdce = (DirectoryCacheEntry *)dircachectx;
+    DirectoryCache *pdc;
+
+    if (!pdce)
+    {
+        return;
+    }
+
+    debuglocal(9, "dircache_write_abort: pdce %p\n", pdce);
+
+    pdc = pdce->pdc;
+
+    /* The entry was removed from the list in dircache_write_begin, just free it. */
+    lockRequest (pdc->mutex);
+    dceDelete (pdce);
     lockRelease (pdc->mutex);
 }
 

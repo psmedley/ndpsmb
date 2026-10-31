@@ -1051,9 +1051,15 @@ int APIENTRY NdpQueryPathInfo (HCONNECTION conn, void *plist, char *szPath)
 			rc = smbwrp_echo(pConn->cli);
 			if (rc) 
 			{
-				rcCon = smbwrp_connect( pRes, &pConn->cli);
+				cli_state *newcli = NULL;
+				rcCon = smbwrp_connect( pRes, &newcli);
 				if (rcCon)
+				{
+					LEAVE();
 					return ERROR_PATH_NOT_FOUND;
+				}
+				smbwrp_disconnect( pRes, pConn->cli);
+				pConn->cli = newcli;
 			}
 			rc = smbwrp_getattr( &pRes->srv, pConn->cli, &finfo);
 			if (rc)
@@ -1061,16 +1067,19 @@ int APIENTRY NdpQueryPathInfo (HCONNECTION conn, void *plist, char *szPath)
 				// remote server not available for first time?
 				if (rc == ERROR_REM_NOT_LIST)
 				{
-					// free current cli resources
-					smbwrp_disconnect( pRes, pConn->cli);
-					// reconnect
-					rcCon = smbwrp_connect( pRes, &pConn->cli);
+					// reconnect, then free the old cli resources
+					cli_state *newcli = NULL;
+					rcCon = smbwrp_connect( pRes, &newcli);
 					if (rcCon != NO_ERROR)
 						debuglocal(9,"NdpQueryPathInfo smbwrp_connect rc = %d\n", rcCon);
 
 					// try file list again if reconnecting worked
 					if (rcCon == NO_ERROR)
+					{
+						smbwrp_disconnect( pRes, pConn->cli);
+						pConn->cli = newcli;
 						rc = smbwrp_getattr( &pRes->srv, pConn->cli, &finfo);
+					}
 				}
 				debuglocal(9,"NdpQueryPathInfo smbwrp_getattr, rc = %d\n", rc);
 				switch (rc)
@@ -1155,6 +1164,7 @@ int APIENTRY NdpFindStart (HCONNECTION conn, void *plist, NDFILEINFOL *pfiparent
 		rc = pathparser(pRes, pConn, dir, path);
 		if (rc)
 		{
+			LEAVE();
 			return rc;
 		}
 //	debug_printf("NdpFindStart Debug3 szPath = %s, dir = %s, path = %s\n", szPath, dir, path);
@@ -1205,22 +1215,31 @@ int APIENTRY NdpFindStart (HCONNECTION conn, void *plist, NDFILEINFOL *pfiparent
 		rc = smbwrp_echo(pConn->cli);
 		if (rc) 
 		{
-		debuglocal(4,"NdpFindStart, smbwrp_echo rc = %d, reconnecting.....\n",rc);
-			int rcCon = smbwrp_connect( pRes, &pConn->cli);
+			debuglocal(4,"NdpFindStart, smbwrp_echo rc = %d, reconnecting.....\n",rc);
+			cli_state *newcli = NULL;
+			int rcCon = smbwrp_connect( pRes, &newcli);
 			if (rcCon)
+			{
+				LEAVE();
 				return ERROR_PATH_NOT_FOUND;
+			}
+			smbwrp_disconnect( pRes, pConn->cli);
+			pConn->cli = newcli;
 		}
 		rc = smbwrp_filelist( &pRes->srv, pConn->cli, &state);
 		// we need to handle reconnection also here, because NdpQueryPathInfo 
 		// could be called with '*' and exit then immediately (without calling libsmb) 
 		if (rc == ERROR_REM_NOT_LIST)
 		{
-			// free current cli resources
-			smbwrp_disconnect( pRes, pConn->cli);
-			// reconnect
-			smbwrp_connect( pRes, &pConn->cli);
-			// try file list again next loop
-			rc = smbwrp_filelist( &pRes->srv, pConn->cli, &state);
+			// reconnect, then free the old cli resources
+			cli_state *newcli = NULL;
+			if (smbwrp_connect( pRes, &newcli) == NO_ERROR)
+			{
+				smbwrp_disconnect( pRes, pConn->cli);
+				pConn->cli = newcli;
+				// try file list again
+				rc = smbwrp_filelist( &pRes->srv, pConn->cli, &state);
+			}
 			debuglocal(9,"NdpFindStart remote connection lost, rc = %d\n", rc);
 		}
 	debuglocal(9,"NdpFindStart <%s> (%s) cnt %d %d\n", szPath, path, count, rc);
@@ -1417,8 +1436,8 @@ int APIENTRY NdpEAQuery (HCONNECTION conn, GEALIST *pGEAList, NDFILEINFOL *pfi, 
 			rc = buildFEALIST((FEALIST *)pFEASrc, pGEAList, pFEAList);
 		}
 	} while (0);
-	free(pchBuffer);
 	debuglocal(9,"NdpEAQuery <%s> %d %d %d\n", pfi->pszName, rc, pFEASrc->cbList, pFEAList->cbList);
+	free(pchBuffer);
 	LEAVE();
 	if (rc)
 		return ERROR_EAS_NOT_SUPPORTED;
@@ -1641,12 +1660,12 @@ int APIENTRY NdpCreateDir (HCONNECTION conn, NDFILEINFOL *pfiparent, char *szDir
 
 		rc = smbwrp_mkdir(pConn->cli, path);
 	} while (0);
-	LEAVE();
 
-	if (path && pRes->easupport)
+	if (rc == NO_ERROR && pRes->easupport)
 	{
 		rcEASet = helperEASet(pConn->cli, pFEAList, path);
 	}
+	LEAVE();
 	debuglocal(9,"NdpCreateDir <%s> (%s) rc=%d, EASupport=%s rc=%d\n", szDirName, path, rc, pRes->easupport?"yes":"no", rcEASet);
 
 	if (rc)
@@ -1887,7 +1906,7 @@ int APIENTRY NdpIOCTL (int type, HRESOURCE resource, char *path, int function, v
 	if (in && insize > 4096)
 	{
 		char out[4096];
-		sprintf (out, "SAMBA IOCTL function = %d, parms [%s] insize = %d, *poutlen = %d", function, in, insize, *poutlen);
+		snprintf (out, sizeof(out), "SAMBA IOCTL function = %d, parms [%.*s] insize = %d, *poutlen = %d", function, 2048, (char *)in, insize, *poutlen);
 		*poutlen = strlen(out);
 		strcpy (in, out);
 		return NO_ERROR;
@@ -1933,7 +1952,7 @@ int APIENTRY NdpFileEAQuery (HCONNECTION conn, NDFILEHANDLE handle, GEALIST *pGE
 	int rc = 0;
 	unsigned long action;
 	const int cbBuffer = 64*1024;
-	FEALIST * pFEASrc;
+	FEALIST * pFEASrc = NULL;
 
 	if (!pFEAList)
 	{
@@ -1986,8 +2005,8 @@ int APIENTRY NdpFileEAQuery (HCONNECTION conn, NDFILEHANDLE handle, GEALIST *pGE
 			rc = buildFEALIST(pFEASrc, pGEAList, pFEAList);
 		}
 	} while (0);
+	debuglocal(9,"NdpFileEAQuery out <%s>/%d pFEASrc->cbList=%d pFEAList->cbList=%d rc=%d\n", pConn->file.fname, pConn->file.fd, pFEASrc ? pFEASrc->cbList : 0, pFEAList->cbList, rc);
 	free(pchBuffer);
-	debuglocal(9,"NdpFileEAQuery out <%s>/%d pFEASrc->cbList=%d pFEAList->cbList=%d rc=%d\n", pConn->file.fname, pConn->file.fd, pFEASrc->cbList, pFEAList->cbList, rc);
 	LEAVE();
 	return rc;
 }
