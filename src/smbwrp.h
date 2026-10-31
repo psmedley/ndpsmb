@@ -222,6 +222,7 @@ void *dircache_write_begin(filelist_state *state,
                            int cFiles);
 void dircache_write_entry(void *dircachectx, const smbwrp_fileinfo *finfo);
 void dircache_write_end(void *dircachectx);
+void dircache_write_abort(void *dircachectx);
 
 void dircache_invalidate(const char *path,
                          struct DirectoryCache *pdc,
