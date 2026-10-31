@@ -61,7 +61,10 @@ void debugInit()
         APIRET rc = NO_ERROR;
 
         // create the debugfile name
-        strncat(debugfile, getenv("ETC"), 2);
+        char *etc = getenv("ETC");
+        if (etc == NULL)
+           return;
+        strncat(debugfile, etc, 2);
         strncat(debugfile, "\\", sizeof(debugfile) - strlen(debugfile) -1);
         strncat(debugfile, "ndpsmb.dbg", sizeof(debugfile) - strlen(debugfile) -1);
 
@@ -148,7 +151,7 @@ void debuglocal(int level, const char * fmt, ...)
 		va_start(args, fmt);
 		vfprintf(f, fmt, args);
 		va_end(args);
-		if (logfile)
+		if (f != stdout)
 		{
 //			fflush(f);
                         fclose(f);

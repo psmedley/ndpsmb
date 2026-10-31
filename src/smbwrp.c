@@ -29,7 +29,10 @@
 #include "trans2.h"
 #include "smbwrp.h"
 #include "util.h"
-#include <math.h>
+
+#ifndef ERROR_BUFFER_OVERFLOW
+#define ERROR_BUFFER_OVERFLOW 111 /* OS/2 base error code */
+#endif
 bool writeLog(); //defined in debug.c
 int getfindinfoL(Connection * pConn, void * plist, smbwrp_fileinfo * finfo, u_long ulAttribute, char * mask); // defined in ndpsmb.c
 struct smb2_hnd {
@@ -110,9 +113,8 @@ initialise structures
 int _System smbwrp_init(void)
 {
 	static int initialised = 0;
-	char *p;
 
-	struct loadparm_context *lp_ctx;
+	/* Intentionally never freed: provides a long-lived talloc_tos() context. */
 	TALLOC_CTX *frame = talloc_stackframe();
 
 	if (initialised) 
@@ -124,7 +126,7 @@ int _System smbwrp_init(void)
 	smb_init_locale();
 
 	if (!lp_load_client(get_dyn_CONFIGFILE())) {
-		debuglocal(0,("Can't load %s, defaults are used!\n",get_dyn_CONFIGFILE()));
+		debuglocal(0,"Can't load %s, defaults are used!\n",get_dyn_CONFIGFILE());
 	}
 	load_interfaces();
 
@@ -184,6 +186,10 @@ int _System smbwrp_connect( Resource* pRes, cli_state ** cli)
 				       pRes->krb5support, /* fallback_after_kerberos */
 				       false, /* use_ccache */
 				       false); /* password_is_nt_hash */
+	if (creds == NULL) {
+		debuglocal(1,"cli_session_creds_init failed\n");
+		return 2;
+	}
 	enum protocol_types protocol = PROTOCOL_NONE;
 	enum smb_signing_setting signing_state =
 		cli_credentials_get_smb_signing(creds);
@@ -194,7 +200,7 @@ int _System smbwrp_connect( Resource* pRes, cli_state ** cli)
 		signing_state = SMB_SIGNING_REQUIRED;
 	}
 
-		debuglocal(1,"Connecting to \\\\%s:*********@%s:%s\\%s. Master %s:%d\n", srv->username,  workgroup, server, share, srv->master, srv->ifmastergroup);
+	debuglocal(1,"Connecting to \\\\%s:*********@%s:%s\\%s. Master %s:%d\n", srv->username, workgroup ? workgroup : "", server, share, srv->master, srv->ifmastergroup);
 
 	if (pRes->ntlmv1support) {
 		lp_set_cmdline("client ntlmv2 auth","no");
@@ -215,8 +221,12 @@ int _System smbwrp_connect( Resource* pRes, cli_state ** cli)
 		debuglocal(4,"Connection to %s failed (Error %s)\n",
 				server,
 				nt_errstr(status));
+		TALLOC_FREE(creds);
 		return 3;
 	}
+
+	/* Tie the credentials lifetime to the connection, cli_shutdown() frees them. */
+	talloc_steal(c, creds);
 
 	DEBUG(4,(" session request ok, c->timeout = %d\n",c->timeout));
 
@@ -228,13 +238,13 @@ int _System smbwrp_connect( Resource* pRes, cli_state ** cli)
 		debuglocal(4,"protocol negotiation failed: %s\n",
 			 nt_errstr(status));
 		cli_shutdown(c);
-		return status;
+		return 3;
 	}
 
 	protocol = smbXcli_conn_protocol(c->conn);
-	debuglocal(4,(" negotiated dialect[%s] against server[%s]\n",
+	debuglocal(4," negotiated dialect[%s] against server[%s]\n",
 		 smb_protocol_types_string(protocol),
-		 smbXcli_conn_remote_name(c->conn)));
+		 smbXcli_conn_remote_name(c->conn));
 
 	if (protocol >= PROTOCOL_SMB2_02) {
 		/* Ensure we ask for some initial credits. */
@@ -299,7 +309,7 @@ int _System smbwrp_connect( Resource* pRes, cli_state ** cli)
 	if (!NT_STATUS_IS_OK(status)) {
 		debuglocal(4,"tree connect failed: %s\n", nt_errstr(status));
 		cli_shutdown(c);
-		return status;
+		return 10;
 	}
 
 	debuglocal(4," tconx ok.\n");
@@ -359,23 +369,24 @@ a wrapper for read()
 *******************************************************/
 int _System smbwrp_read(cli_state * cli, smbwrp_file * file, void *buf, unsigned long count, unsigned long * result)
 {
-	int ret;
+	NTSTATUS status;
+	size_t nread = 0;
 
 	if (!cli || !file || !buf || !result) 
 	{
 		return maperror(EINVAL);
 	}
-	size_t nread;
 	*result = 0;
-	ret = cli_read(cli, file->fd, buf, file->offset, count, &nread);
-	if (ret == -1) 
+	status = cli_read(cli, file->fd, buf, file->offset, count, &nread);
+	if (!NT_STATUS_IS_OK(status)) 
 	{
+		debuglocal(4," smbwrp_read failed: %s\n", nt_errstr(status));
 		return os2cli_errno(cli);
 	}
 
 	file->offset += nread;
 	*result = nread;
-	debuglocal(4," smbwrp_read successful, nread = %d, ret = %d\n",nread,ret);
+	debuglocal(4," smbwrp_read successful, nread = %d\n",nread);
 	return 0;	
 }
 
@@ -459,7 +470,6 @@ int _System smbwrp_close(cli_state * cli, smbwrp_file * file)
 
 int _System smbwrp_setfilesize(cli_state * cli, smbwrp_file * file, long long newsize)
 {
-	int rc = 0;
 	if (!cli || !file) 
 	{
 		return maperror(EINVAL);
@@ -468,8 +478,9 @@ int _System smbwrp_setfilesize(cli_state * cli, smbwrp_file * file, long long ne
 	debuglocal(4,"smbwrp_setnewfilesize(%s) %lld\n", file->fname, newsize);
 	if (!NT_STATUS_IS_OK(cli_ftruncate(cli, file->fd, newsize)))
 	{
-	debuglocal(4,"smbwrp_setnewfilesize - cli_ftruncate errno = %d\n",cli_errno(cli));
-	}	
+		debuglocal(4,"smbwrp_setnewfilesize - cli_ftruncate errno = %d\n",cli_errno(cli));
+		return os2cli_errno(cli);
+	}
 	return 0;
 }
 
@@ -553,6 +564,10 @@ int _System smbwrp_lseek(cli_state * cli, smbwrp_file * file, int whence, long l
 		file->offset = offset;
 		break;
 	case SEEK_CUR:
+		if (offset < 0 && (unsigned long long)(-offset) > file->offset)
+		{
+			return maperror(EINVAL);
+		}
 		file->offset += offset;
 		break;
 	case SEEK_END:
@@ -580,6 +595,10 @@ int _System smbwrp_lseek(cli_state * cli, smbwrp_file * file, int whence, long l
 			else {
 				return 0;
 			}
+		}
+		if (size + offset < 0)
+		{
+			return maperror(EINVAL);
 		}
 		file->offset = size + offset;
 		break;
@@ -723,14 +742,16 @@ static NTSTATUS smbwrp_dir_add(smbwrp_fileinfo *finfo, const char *mask, void *s
 	if (state && finfo)
 	{
 		filelist_state * st  = (filelist_state *)state;
-	    	char fullname[ _MAX_PATH] = {0};
-	    	debuglocal(8,"adding <%s> %d %d %d\n", finfo->fname, sizeof(st->finfo), st->datalen, sizeof(st->finfo.fname));
+		char fullname[ _MAX_PATH] = {0};
+		debuglocal(8,"adding <%s> %d %d %d\n", finfo->fname, sizeof(st->finfo), st->datalen, sizeof(st->finfo.fname));
 		memcpy(&st->finfo, finfo, sizeof(st->finfo));
-		strncpy(fullname, st->dir, strlen(st->dir));
+		strncpy(fullname, st->dir, sizeof(fullname) - 1);
 		strncat(fullname, finfo->fname, sizeof(fullname) - strlen(fullname) -1);
-		strncpy(st->finfo.fname, fullname, sizeof(st->finfo.fname));
+		strncpy(st->finfo.fname, fullname, sizeof(st->finfo.fname) - 1);
+		st->finfo.fname[sizeof(st->finfo.fname) - 1] = 0;
 		getfindinfoL( st->pConn, st->plist, &st->finfo, st->ulAttribute, st->dir_mask);
 	}
+	return NT_STATUS_OK;
 }
 
 static void smbwrp_special_add(const char * name, void * state)
@@ -788,10 +809,11 @@ static void smbwrp_share_add(const char *share, uint32_t type,
 struct cli_list_sync_state {
 	const char *mask;
 	uint32_t attribute;
-	NTSTATUS (*fn)(struct file_info *finfo,
+	NTSTATUS (*fn)(smbwrp_fileinfo *finfo,
 		       const char *mask,
 		       void *private_data);
 	void *private_data;
+	void *dircachectx;
 	NTSTATUS status;
 	bool processed_file;
 };
@@ -804,12 +826,8 @@ static void list_files_sync_cb(struct tevent_req *subreq)
 	struct cli_list_sync_state *state =
 		tevent_req_callback_data_void(subreq);
 	struct file_info *finfo;
-	void *dircachectx = NULL;
 	smbwrp_fileinfo wrpfinfo;
 	bool ok;
-
-	//Init cache - don't know number of files so init with 128
-	dircachectx = dircache_write_begin(state->private_data, 128);
 
 	state->status = cli_list_recv(subreq, talloc_tos(), &finfo);
 	/* No TALLOC_FREE(subreq), we get here more than once */
@@ -836,6 +854,7 @@ static void list_files_sync_cb(struct tevent_req *subreq)
 		 *
 		 * https://bugzilla.samba.org/show_bug.cgi?id=10260
 		 */
+		TALLOC_FREE(finfo);
 		return;
 	}
 
@@ -852,10 +871,9 @@ static void list_files_sync_cb(struct tevent_req *subreq)
 
 	state->status = state->fn(&wrpfinfo, state->mask, state->private_data);
 	// Also add the entry to the cache.
-	dircache_write_entry(dircachectx, &wrpfinfo);
+	dircache_write_entry(state->dircachectx, &wrpfinfo);
 
 	state->processed_file = true;
-	dircache_write_end(dircachectx);
 	TALLOC_FREE(finfo);
 }
 
@@ -881,8 +899,7 @@ static NTSTATUS list_files(struct cli_state *cli, const char *mask, uint16_t att
 	NTSTATUS status = NT_STATUS_NO_MEMORY;
 	uint16_t info_level;
 	enum protocol_types proto = smbXcli_conn_protocol(cli->conn);
-	size_t num_finfo;
-	smbwrp_fileinfo wrpfinfo;
+	int num_finfo;
 
 	/* Try to get the listing from cache. */
 	if (dircache_list_files(fn, state.private_data, &num_finfo))
@@ -917,9 +934,14 @@ static NTSTATUS list_files(struct cli_state *cli, const char *mask, uint16_t att
 	}
 	tevent_req_set_callback(req, list_files_sync_cb, &state);
 
+	/* Init cache - don't know number of files so init with 128 */
+	state.dircachectx = dircache_write_begin(state.private_data, 128);
+
 	if (!tevent_req_poll_ntstatus(req, ev, &status)) {
 		goto fail;
 	}
+
+	status = state.status;
 
 	if (NT_STATUS_EQUAL(status, NT_STATUS_NO_MORE_FILES)) {
 		status = NT_STATUS_OK;
@@ -930,6 +952,14 @@ static NTSTATUS list_files(struct cli_state *cli, const char *mask, uint16_t att
 	}
 
  fail:
+	if (state.dircachectx != NULL) {
+		if (NT_STATUS_IS_OK(status)) {
+			dircache_write_end(state.dircachectx);
+		} else {
+			/* Don't cache a partial or failed listing. */
+			dircache_write_abort(state.dircachectx);
+		}
+	}
 	TALLOC_FREE(frame);
 	return status;
 }
@@ -1093,8 +1123,8 @@ typedef struct _FEALIST     /* feal */
 
 static int unilistea(cli_state * cli, char *fname, void * buffer, unsigned long size)
 {
-	int fnum, i;
-	int gotsize = sizeof(unsigned long);
+	int i;
+	unsigned long gotsize = sizeof(unsigned long);
 	size_t num_eas;
 	struct ea_struct *ea_list = NULL;
 	TALLOC_CTX *mem_ctx;
@@ -1126,7 +1156,7 @@ static int unilistea(cli_state * cli, char *fname, void * buffer, unsigned long 
 			continue;
 		}
 		gotsize += sizeof(FEA) + namelen + ea_list[i].value.length + 1;
-		if (size >= gotsize)
+		if (gotsize <= size)
 		{
 			p->fEA = 0;
 			p->cbName = namelen;
@@ -1141,6 +1171,11 @@ static int unilistea(cli_state * cli, char *fname, void * buffer, unsigned long 
 	pfealist->cbList = gotsize;
 
 	talloc_destroy(mem_ctx);
+	if (gotsize > size)
+	{
+		/* Buffer too small: cbList holds the required size, the list is incomplete. */
+		return ERROR_BUFFER_OVERFLOW;
+	}
 	return 0;
 }
 
@@ -1194,27 +1229,42 @@ int _System smbwrp_dskattr(cli_state * cli, FSALLOCATE *pfsa)
 		". %" PRIu64 " blocks available\n",
 		total, bsize, avail);
 
-	// YD currently Samba return it in MB!
-	pfsa->cSectorUnit = 1;
-	if (bsize >= 65536) 
+	/*
+	 * FSALLOCATE: cbSector is a USHORT, cSectorUnit/cUnit/cUnitAvail are ULONGs.
+	 * Total bytes = cUnit * cSectorUnit * cbSector.
+	 */
 	{
-		pfsa->cUnit = total*1024;
-		pfsa->cUnitAvail = avail*1024;
-		pfsa->cbSector = bsize/1024;
-	} 
-	else if (total > 4294967295)
-	{
-		/* total will overflow unsigned long */
-		int scale = ceil (total/4294967295);
-		pfsa->cUnit = total/scale;
-		pfsa->cUnitAvail = avail/scale;
-		pfsa->cbSector = bsize*scale;
-	}
-	else 
-	{
-		pfsa->cUnit = total;
-		pfsa->cUnitAvail = avail;
-		pfsa->cbSector = bsize;
+		uint64_t sector = bsize ? bsize : 512;
+		uint64_t spu = 1;   /* sectors per allocation unit */
+		uint64_t scale;
+
+		/* Split large block sizes so the sector size fits in a USHORT. */
+		while (sector > 0xFFFF && (sector % 2) == 0)
+		{
+			sector /= 2;
+			spu *= 2;
+		}
+		if (sector > 0xFFFF)
+		{
+			/* Odd, huge block size - fall back to 512 byte sectors. */
+			total = total * sector / 512;
+			avail = avail * sector / 512;
+			sector = 512;
+		}
+
+		/* Scale the unit count so it fits in a ULONG. */
+		scale = (total + 0xFFFFFFFEull) / 0xFFFFFFFFull;
+		if (scale > 1)
+		{
+			total /= scale;
+			avail /= scale;
+			spu *= scale;
+		}
+
+		pfsa->cSectorUnit = (unsigned long)spu;
+		pfsa->cUnit = (unsigned long)total;
+		pfsa->cUnitAvail = (unsigned long)avail;
+		pfsa->cbSector = (unsigned short)sector;
 	}
 
 	return 0;
