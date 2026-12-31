@@ -408,6 +408,8 @@ int _System smbwrp_connect( Resource* pRes, cli_state ** cli)
 		return status;
 	}
 
+	TALLOC_FREE(creds);
+
 	debuglocal(4," tconx ok.\n");
 	
 	// save cli_state pointer
