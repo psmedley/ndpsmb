@@ -362,7 +362,7 @@ int _System smbwrp_connect( Resource* pRes, cli_state ** cli)
 		}
 		debuglocal(4,"Anonymous login successful\n");
 	}
-	TALLOC_FREE(creds);
+
 	if (!NT_STATUS_IS_OK(status)) {
 		debuglocal(4,"cli_init_creds() failed\n");
 		cli_shutdown(c);
@@ -414,6 +414,8 @@ int _System smbwrp_connect( Resource* pRes, cli_state ** cli)
 			return status;
 		}
 	}
+
+	TALLOC_FREE(creds);
 
 	debuglocal(4," tconx ok.\n");
 	
